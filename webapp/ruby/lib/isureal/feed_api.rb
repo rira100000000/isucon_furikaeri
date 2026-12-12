@@ -22,14 +22,38 @@ module Isureal
       viewer = load_viewer_context(db, current_session.user_id)
       return json_response(200, { items: [], hasMore: false }) if viewer.nil?
 
+      # 今日まだ投稿していない人には、ほかの人の投稿は見えない（can_view? が必ず false）。DB を引かずに返す
+      return json_response(200, { items: [], hasMore: false }) unless viewer.has_posted_today
+
       following = {}
       if input[:feed] == 'following'
         db.select_values('SELECT followee_id FROM follows WHERE follower_id = $1', viewer.id).each { |id| following[id] = true }
       end
+      # フィードの種類に合う投稿だけを DB で絞り込む（以前は開いている投稿期間の全投稿を読んで Ruby で絞っていた）。
+      # 絞り込みは matches_feed? を必ず満たしうるものに限り、最終的な判定は下の Ruby 側で従来どおり行う
+      feed_filter, filter_arg =
+        case input[:feed]
+        when 'public' then ["AND p.visibility = 'public'", nil]
+        else
+          authors = case input[:feed]
+                    when 'friends' then viewer.friends.keys
+                    when 'friends-of-friends' then viewer.friends_of_friends.keys.reject { |id| viewer.friends[id] }
+                    else following.keys
+                    end
+          return json_response(200, { items: [], hasMore: false }) if authors.empty?
+
+          ['AND p.author_id = ANY($4::varchar[])', Isureal.pg_text_array(authors)]
+        end
       before_posted_at, before_id = ranked ? [nil, ''] : input.values_at(:before_posted_at, :before_id)
-      posts = select_posts_with_author(db, <<~SQL, viewer.id, before_posted_at, before_id)
+      args = [viewer.id, before_posted_at, before_id]
+      args << filter_arg if filter_arg
+      posts = select_posts_with_author(db, <<~SQL, *args)
         AND p.author_id <> $1 AND w.ended_at IS NULL
+        -- 開いている投稿期間の ID を先に配列で求め、posts はインデックス（posting_window_id）で引かせる。
+        -- 使い回しの実行計画が posts の全件走査を選ぶことがあるため
+        AND p.posting_window_id = ANY(ARRAY(SELECT id FROM posting_windows WHERE ended_at IS NULL))
         AND ($2::timestamptz IS NULL OR (p.posted_at, p.id) < ($2, $3))
+        #{feed_filter}
         ORDER BY p.posted_at DESC, p.id DESC
       SQL
       candidates = posts.select { |post| viewer.can_view?(post) && matches_feed?(viewer, following, post, input[:feed]) }

@@ -2,10 +2,30 @@
 
 require 'openssl'
 
+# 署名計算の C 拡張（ext/isureal_sig、Ruby 版の約 33 倍速く、計算中は GVL を手放す）。
+# ビルドされていなければ Ruby 版で計算する
+begin
+  require_relative '../isureal_sig'
+rescue LoadError
+  nil
+end
+
 module Isureal
   module ImageSignature
     IMAGE_URL_LIFETIME = 24 * 60 * 60
     IMAGE_SIGNATURE_ITERATIONS = 1000
+    # exp をこの秒数単位に切り捨てる。同じ画像なら 1 時間は同じ URL・同じ署名になり、
+    # キャッシュと事前計算（SignatureStore）が効く。
+    # exp は常に「23 時間後〜24 時間後」で、仕様（現在より後で 24 時間以内）を満たす
+    IMAGE_URL_EXP_GRANULARITY = 60 * 60
+    # 署名（HMAC-SHA256 を 1000 回重ねる、1 回約 8ms）のキャッシュ。プロセスごとに持ち、
+    # 2 世代（current / previous）で古いものから捨てる
+    SIGNATURE_CACHE_LIMIT = 50_000
+    @signature_cache_mutex = Mutex.new
+    @signature_cache_current = {}
+    @signature_cache_previous = {}
+    # 事前計算された署名（exp => { 画像 ID => 署名 }）。SignatureStore が DB から読み込んで入れる
+    @precomputed = {}
 
     module_function
 
@@ -15,8 +35,46 @@ module Isureal
       [secret_key_hash].pack('H*')
     end
 
+    def current_exp(now = Time.now.to_i)
+      (now + IMAGE_URL_LIFETIME) / IMAGE_URL_EXP_GRANULARITY * IMAGE_URL_EXP_GRANULARITY
+    end
+
+    def store_precomputed(exp, image_id, sig)
+      (@precomputed[exp] ||= {})[image_id] = sig
+    end
+
+    def prune_precomputed(now)
+      @precomputed.delete_if { |exp, _| exp <= now }
+    end
+
+    # signature と同じ値を返す。事前計算されていればそれを、(鍵, 画像, 期限) が同じなら前回の結果を使う。
+    # 画像の持ち主と持ち主の鍵は変わらないので、事前計算の署名は (画像, 期限) だけで引いてよい
+    def cached_signature(key, image_id, exp)
+      precomputed = @precomputed[exp]&.[](image_id)
+      return precomputed if precomputed
+
+      cache_key = "#{exp}:#{image_id}:".b << key
+      cached = @signature_cache_mutex.synchronize do
+        @signature_cache_current[cache_key] ||
+          ((value = @signature_cache_previous[cache_key]) && (@signature_cache_current[cache_key] = value))
+      end
+      return cached if cached
+
+      value = signature(key, image_id, exp)
+      @signature_cache_mutex.synchronize do
+        if @signature_cache_current.size >= SIGNATURE_CACHE_LIMIT
+          @signature_cache_previous = @signature_cache_current
+          @signature_cache_current = {}
+        end
+        @signature_cache_current[cache_key] = value
+      end
+      value
+    end
+
     def signature(key, image_id, exp)
       value = "#{exp}:#{image_id}".b
+      return SigExt.iterated_hmac(key, value, IMAGE_SIGNATURE_ITERATIONS) if defined?(SigExt)
+
       mac = OpenSSL::HMAC.new(key, 'SHA256')
       IMAGE_SIGNATURE_ITERATIONS.times { value = mac.reset.update(value).digest }
       value
@@ -36,8 +94,8 @@ module Isureal
     end
 
     def signed_url(user, image_id)
-      exp = Time.now.to_i + IMAGE_URL_LIFETIME
-      sig = encode(signature(user.image_key, image_id, exp))
+      exp = current_exp
+      sig = encode(cached_signature(user.image_key, image_id, exp))
       "/api/images/#{escape_path(image_id)}?exp=#{exp}&sig=#{sig}"
     end
 

@@ -5,6 +5,11 @@ require 'date'
 require 'pg'
 
 module Isureal
+  # PostgreSQL の配列のテキスト表現（'{"a","b"}'）。$1::text[] に渡す
+  def self.pg_text_array(values)
+    "{#{values.map { |v| %("#{v.to_s.gsub(/["\\]/) { |c| "\\#{c}" }}") }.join(',')}}"
+  end
+
   class Database
     def initialize(options, size:, timeout: 60)
       PG.connect(**options).close

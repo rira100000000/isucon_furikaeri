@@ -26,6 +26,12 @@ module Isureal
       !banned_until.nil? && Time.now < banned_until
     end
 
+    # アプリ内で BAN したとき、次の再読み込みを待たずにこのプロセスで即座に効かせる
+    def add(ip, banned_until)
+      snapshot = @snapshot || Snapshot.new(loaded_at: monotonic_now, bans: {})
+      @snapshot = snapshot.with(bans: snapshot.bans.merge(ip => banned_until))
+    end
+
     private
 
     def load_ip_bans(db)
@@ -34,6 +40,26 @@ module Isureal
     end
 
     def monotonic_now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+
+  # BAN 中の IP を Rack の一番外側で弾く。Sinatra・アクションログを通さないので、
+  # 不正な利用者が送り続ける要求を最小の CPU で返せる（応答は App の before フィルタと同じ 403 ip_banned）
+  class IPBanFilter
+    BODY = Response.encode_json({ error: 'ip_banned' }).freeze
+
+    def initialize(app, db:, ip_bans:)
+      @app = app
+      @db = db
+      @ip_bans = ip_bans
+    end
+
+    def call(env)
+      if @ip_bans.banned?(@db, IPBan.extract_client_ip(env))
+        return [403, { 'content-type' => 'application/json', 'content-length' => BODY.bytesize.to_s }, [BODY]]
+      end
+
+      @app.call(env)
+    end
   end
 
   module IPBan

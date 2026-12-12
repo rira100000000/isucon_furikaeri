@@ -1,2 +1,7 @@
 /.bundle/
 /vendor/
+/lib/isureal_sig.so
+/ext/isureal_sig/Makefile
+/ext/isureal_sig/*.o
+/ext/isureal_sig/*.so
+/ext/isureal_sig/mkmf.log

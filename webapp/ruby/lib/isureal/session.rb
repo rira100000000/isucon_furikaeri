@@ -20,13 +20,26 @@ module Isureal
 
       token = auth_header.delete_prefix('Bearer ')
       token_hash = Digest::SHA256.hexdigest(token)
+      cache = Isureal.session_cache
+      if cache
+        cached = cache.fetch(token_hash)
+        return cached if cached
+
+        generation = cache.generation
+      end
       row = db.get(<<~SQL, token_hash)
         SELECT s.user_id, s.token_hash, s.created_at, u.region
         FROM login_sessions s JOIN users u ON u.id = s.user_id
         WHERE s.token_hash = $1
           AND s.active = true AND u.status = 'active'
       SQL
-      row && Session.new(**row)
+      return nil if row.nil?
+
+      session = Session.new(**row).freeze
+      # 自分のリージョンのセッションだけを入れる。リージョンを変えたユーザーは、元のリージョンのサーバ
+      # （変更を処理したサーバ）ではその場で消され、移った先のサーバにはもともと入っていない
+      cache&.store(session, generation) if session.region == config.region
+      session
     end
 
     def session_middleware(auth_required)
@@ -46,6 +59,7 @@ module Isureal
           WHERE user_id = $1 AND active = true AND token_hash = $2
         SQL
       end
+      Isureal.session_cache&.invalidated_here(user_id)
     end
 
     # 2026-09-03: リファクタリング後にこの関数の利用がないようです。消すのはいかがでしょうか
@@ -57,17 +71,19 @@ module Isureal
       random_token = SecureRandom.uuid
       token_hash = Digest::SHA256.hexdigest(random_token)
       tx.get_value!("SELECT id FROM users WHERE id = $1 AND status = 'active' FOR NO KEY UPDATE", user_id)
-      tx.exec(<<~SQL, user_id)
-        UPDATE login_sessions
-        SET active = false, invalidated_at = clock_timestamp(), reason = 'replaced'
-        WHERE user_id = $1 AND active = true
-      SQL
-      session_id = SecureRandom.uuid
-      tx.exec(<<~SQL, session_id, user_id, token_hash)
+      # 古いセッションの無効化と新しいセッションの作成を1文で行い、RETURNING で受け取る
+      # （以前は UPDATE・INSERT・読み直しの3往復を、ユーザーの行ロックを持ったまま行っていた）
+      row = tx.get!(<<~SQL, SecureRandom.uuid, user_id, token_hash)
+        WITH replaced AS (
+          UPDATE login_sessions
+          SET active = false, invalidated_at = clock_timestamp(), reason = 'replaced'
+          WHERE user_id = $2 AND active = true
+        )
         INSERT INTO login_sessions (id, user_id, token_hash)
         VALUES ($1, $2, $3)
+        RETURNING user_id, token_hash, created_at
       SQL
-      session = get_login_session(tx, session_id)
+      session = Session.new(**row)
       session.token = random_token
       session
     end

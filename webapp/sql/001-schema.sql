@@ -16,7 +16,8 @@ DROP TABLE IF EXISTS
   login_sessions,
   administrators,
   users,
-  image_objects;
+  image_objects,
+  image_signatures;
 
 -- [作問] 画像情報
 -- [作問] usernameも当然UniqueだがIndex貼っていないので気を付けること
@@ -89,6 +90,7 @@ CREATE TABLE users (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+CREATE UNIQUE INDEX users_username_key ON users(username);
 ALTER TABLE image_objects ADD CONSTRAINT image_objects_owner_fk FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE RESTRICT;
 
 -- 2026-09-10 管理者を消す時のオペレーションはどうすればよいですか？
@@ -183,6 +185,8 @@ CREATE TABLE posts (
 );
 CREATE INDEX posts_author_id ON posts(author_id);
 CREATE INDEX posts_posting_window_id ON posts(posting_window_id);
+-- 画像の閲覧可否チェック（GET /api/images/:id）で、画像を使う投稿・RealMoji を引くため
+CREATE INDEX posts_image_id_active ON posts(image_id) WHERE deleted_at IS NULL;
 
 CREATE TABLE friend_requests (
   id varchar(36) PRIMARY KEY,
@@ -205,6 +209,58 @@ CREATE TABLE realmojis (
 );
 CREATE UNIQUE INDEX realmojis_one_active ON realmojis(post_id,reactor_id) WHERE replaced_at IS NULL AND deleted_at IS NULL;
 CREATE INDEX realmojis_post_id ON realmojis(post_id);
+CREATE INDEX realmojis_image_id_active ON realmojis(image_id) WHERE replaced_at IS NULL AND deleted_at IS NULL;
+-- 画像 URL の署名の事前計算（SignatureStore）。exp ごとに (画像, 署名) を持つ
+CREATE TABLE IF NOT EXISTS image_signatures (
+  seq bigserial UNIQUE,
+  image_id text NOT NULL,
+  exp bigint NOT NULL,
+  sig text NOT NULL,
+  PRIMARY KEY (image_id, exp)
+);
+-- ユーザー検索の一覧キャッシュ（UserDirectory）用。username・display_name・status が変わるたびに番号を振り直し、
+-- 各プロセスは前回より後の番号の行だけを読んで手元の一覧を更新する
+CREATE SEQUENCE IF NOT EXISTS users_search_seq;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS search_seq bigint;
+CREATE INDEX IF NOT EXISTS users_search_seq_idx ON users(search_seq);
+CREATE OR REPLACE FUNCTION users_bump_search_seq() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.search_seq := nextval('users_search_seq');
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS users_bump_search_seq ON users;
+CREATE TRIGGER users_bump_search_seq BEFORE INSERT OR UPDATE OF username, display_name, status ON users
+  FOR EACH ROW EXECUTE FUNCTION users_bump_search_seq();
+-- セッションのキャッシュ（SessionCache）への無効化の通知。セッションが無効になったときと、
+-- ユーザーの状態・リージョンが変わったときに、ユーザー ID を NOTIFY する（コミット時に届く）
+CREATE OR REPLACE FUNCTION notify_session_invalidation_by_session() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_notify('session_invalidation', NEW.user_id);
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION notify_session_invalidation_by_user() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_notify('session_invalidation', NEW.id);
+  RETURN NULL;
+END $$;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'login_sessions_notify_invalidation') THEN
+    CREATE TRIGGER login_sessions_notify_invalidation AFTER UPDATE OF active ON login_sessions
+      FOR EACH ROW WHEN (OLD.active AND NOT NEW.active) EXECUTE FUNCTION notify_session_invalidation_by_session();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'users_notify_session_invalidation') THEN
+    CREATE TRIGGER users_notify_session_invalidation AFTER UPDATE OF status, region ON users
+      FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status OR OLD.region IS DISTINCT FROM NEW.region)
+      EXECUTE FUNCTION notify_session_invalidation_by_user();
+  END IF;
+END $$;
+-- 全件走査になっていた検索用
+CREATE INDEX image_objects_created_at_id ON image_objects(created_at, id); -- 署名の事前計算の続き読み
+CREATE INDEX friendships_user_high_id ON friendships(user_high_id); -- 友達一覧（user_low_id = $1 OR user_high_id = $1）の後半側
+CREATE INDEX friend_requests_recipient_pending ON friend_requests(recipient_id) WHERE status = 'pending'; -- 受信中の申請一覧・保留中の申請の確認
+CREATE INDEX friend_requests_requester_pending ON friend_requests(requester_id) WHERE status = 'pending'; -- 送信中の申請一覧・保留中の申請の確認
+CREATE INDEX login_sessions_token_hash ON login_sessions(token_hash); -- 全リクエストのセッション確認
+CREATE INDEX login_sessions_user_id_active ON login_sessions(user_id) WHERE active; -- ログイン・ログアウト・退会時の無効化
 
 CREATE TABLE comments (
   id varchar(36) PRIMARY KEY,
@@ -216,10 +272,12 @@ CREATE TABLE comments (
 );
 CREATE INDEX comments_post_id ON comments(post_id);
 
+-- 外部キーは付けない。通知は投稿期間を開く文で「作った投稿期間」と「有効なユーザー」から作るので必ず存在し、
+-- ユーザーと投稿期間は削除されない。1 回に全ユーザー分（約 1100 件）作るので、外部キーの確認が処理時間の 7 割を占めていた
 CREATE TABLE notifications (
   id varchar(36) PRIMARY KEY,
-  user_id varchar(36) NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-  posting_window_id varchar(36) NOT NULL REFERENCES posting_windows(id) ON DELETE RESTRICT,
+  user_id varchar(36) NOT NULL,
+  posting_window_id varchar(36) NOT NULL,
   created_at timestamptz NOT NULL,
   UNIQUE(user_id,posting_window_id)
 );

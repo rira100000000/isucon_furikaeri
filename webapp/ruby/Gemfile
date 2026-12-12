@@ -8,6 +8,8 @@ gem 'pg'
 gem 'puma'
 gem 'rubyzip'
 gem 'sinatra'
+# CPU プロファイル用（ISUREAL_STACKPROF=1 のときだけ config/puma.rb で読み込む）
+gem 'stackprof', require: false
 
 group :test do
   gem 'minitest'

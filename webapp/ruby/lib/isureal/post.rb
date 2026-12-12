@@ -86,32 +86,50 @@ module Isureal
       select_posts_with_author(db, 'AND p.id = $1', post_id).first
     end
 
-    def load_viewer_context(db, viewer_id)
-      user = get_user(db, viewer_id)
-      return nil if user.nil?
-
-      viewer = ViewerContext.new(user:, friends: {}, friends_of_friends: {}, mutual_friends: Hash.new(0))
-      viewer.has_posted_today = db.get_value!(<<~SQL, viewer.id, viewer.region)
-        SELECT EXISTS(
+    # 閲覧者の情報（本人・今日投稿したか・ブロック・友達・友達どうしの友達関係）を 1 回の問い合わせで取る。
+    # 以前は 5 往復で、フィードを読むたび（ゲート通過の最後の一歩）にかかっていた
+    VIEWER_CONTEXT_SQL = <<~SQL
+      WITH f AS (
+        SELECT ARRAY(
+          SELECT CASE WHEN user_low_id = $1 THEN user_high_id ELSE user_low_id END
+          FROM friendships WHERE user_low_id = $1 OR user_high_id = $1
+        ) AS ids
+      )
+      SELECT #{USER_COLUMNS.map { |c| "u.#{c}" }.join(', ')},
+        EXISTS(
           SELECT 1 FROM posts p
           JOIN posting_windows posted ON posted.id = p.posting_window_id
-          JOIN posting_windows current ON current.region = $2 AND current.ended_at IS NULL
+          JOIN posting_windows current ON current.region = u.region AND current.ended_at IS NULL
                                       AND current.local_date = posted.local_date
-          WHERE p.author_id = $1 AND p.deleted_at IS NULL
-        )
-      SQL
-      viewer.blocked = get_blocked_user_ids(db, viewer.id)
-      friends = get_friend_ids(db, viewer.id)
-      return viewer if friends.empty?
+          WHERE p.author_id = u.id AND p.deleted_at IS NULL
+        ) AS has_posted_today,
+        ARRAY(
+          SELECT CASE WHEN blocker_id = $1 THEN blocked_id ELSE blocker_id END
+          FROM block_relations WHERE blocker_id = $1 OR blocked_id = $1
+        ) AS blocked_ids,
+        (SELECT ids FROM f) AS friend_ids,
+        -- 友達が片側にいる友達関係。友達の ID を配列にしてから引く（IN (副問い合わせ) だと全件走査になる）
+        ARRAY(
+          SELECT fs.user_low_id || ' ' || fs.user_high_id FROM friendships fs
+          WHERE fs.user_low_id = ANY((SELECT ids FROM f)::varchar[]) OR fs.user_high_id = ANY((SELECT ids FROM f)::varchar[])
+        ) AS friend_pairs
+      FROM users u
+      WHERE u.id = $1 AND u.status = 'active'
+    SQL
 
-      friends.each { |id| viewer.friends[id] = true }
-      friendships = db.select(
-        "SELECT user_low_id, user_high_id FROM friendships WHERE user_low_id IN (#{in_placeholders(1, friends.length)}) OR user_high_id IN (#{in_placeholders(friends.length + 1, friends.length)})",
-        *friends, *friends
-      )
-      friendships.each do |friendship|
-        low = friendship[:user_low_id]
-        high = friendship[:user_high_id]
+    def load_viewer_context(db, viewer_id)
+      row = db.get(VIEWER_CONTEXT_SQL, viewer_id)
+      return nil if row.nil?
+
+      user = User.from_row(row).set_image_key
+      viewer = ViewerContext.new(user:, friends: {}, friends_of_friends: {}, mutual_friends: Hash.new(0))
+      viewer.has_posted_today = row[:has_posted_today]
+      viewer.blocked = row[:blocked_ids].to_h { |id| [id, true] }
+      row[:friend_ids].each { |id| viewer.friends[id] = true }
+      return viewer if viewer.friends.empty?
+
+      row[:friend_pairs].each do |pair|
+        low, high = pair.split(' ', 2)
         if viewer.friends[low]
           viewer.friends_of_friends[high] = true
           viewer.mutual_friends[high] += 1 if high != viewer.id

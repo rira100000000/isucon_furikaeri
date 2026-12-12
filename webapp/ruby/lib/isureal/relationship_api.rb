@@ -23,14 +23,19 @@ module Isureal
       input = bind(RELATIONSHIP_TARGET_REQUEST)
       actor = current_session.user_id
       relationship_transaction(actor, input[:user_id]) do |tx|
-        target = get_user(tx, input[:user_id]) or raise NoRowsError
-        raise APIError.new(409, 'relationship_conflict') if target.account_type != 'certified_public'
-        raise APIError.new(409, 'relationship_conflict') if blocked?(tx, actor, target.id)
-        if tx.get_value!('SELECT EXISTS(SELECT 1 FROM follows WHERE follower_id=$1 AND followee_id=$2)', actor, target.id)
-          raise APIError.new(409, 'relationship_conflict')
-        end
+        # 相手の種別・ブロック・既存フォローを1回の往復でまとめて確かめる（以前は3往復）
+        state = tx.get(<<~SQL, actor, input[:user_id])
+          SELECT u.account_type,
+                 EXISTS(SELECT 1 FROM block_relations
+                        WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1)) AS blocked,
+                 EXISTS(SELECT 1 FROM follows WHERE follower_id = $1 AND followee_id = $2) AS following
+          FROM users u WHERE u.id = $2 AND u.status = 'active'
+        SQL
+        raise NoRowsError if state.nil?
+        raise APIError.new(409, 'relationship_conflict') if state[:account_type] != 'certified_public'
+        raise APIError.new(409, 'relationship_conflict') if state[:blocked] || state[:following]
 
-        tx.exec('INSERT INTO follows (id, follower_id, followee_id) VALUES ($1,$2,$3)', SecureRandom.uuid, actor, target.id)
+        tx.exec('INSERT INTO follows (id, follower_id, followee_id) VALUES ($1,$2,$3)', SecureRandom.uuid, actor, input[:user_id])
       end
       no_content(204)
     end

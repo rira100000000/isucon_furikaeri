@@ -19,6 +19,22 @@ module Isureal
       'cancel' => 'cancelled',
     }.freeze
 
+    FRIEND_REQUEST_COLUMNS = 'id, requester_id, recipient_id, status, created_at, updated_at'
+
+    # 申請を作るときの状態確認（$1=申請者, $2=相手, $3/$4=2人の id の小さい方/大きい方）
+    FRIEND_REQUEST_STATE = <<~SQL
+      SELECT EXISTS(SELECT 1 FROM block_relations
+                    WHERE (blocker_id = $1 AND blocked_id = $2) OR (blocker_id = $2 AND blocked_id = $1)) AS blocked,
+             EXISTS(SELECT 1 FROM friendships WHERE user_low_id = $3 AND user_high_id = $4) AS friends,
+             pending.id AS pending_id, pending.requester_id AS pending_requester_id
+      FROM (SELECT 1) one
+      LEFT JOIN LATERAL (
+        SELECT id, requester_id FROM friend_requests
+        WHERE status = 'pending' AND ((requester_id = $1 AND recipient_id = $2) OR (requester_id = $2 AND recipient_id = $1))
+        LIMIT 1
+      ) pending ON true
+    SQL
+
     def friend_request_response(request)
       { relationId: request.id, status: request.status, updatedAt: Response.format_time(request.updated_at) }
     end
@@ -28,26 +44,27 @@ module Isureal
       actor = current_session.user_id
       recipient_id = input[:recipient_id]
       request = relationship_transaction(actor, recipient_id) do |tx|
-        raise APIError.new(409, 'relationship_conflict') if blocked?(tx, actor, recipient_id)
-        raise APIError.new(409, 'relationship_conflict') if get_friend_ids(tx, actor).include?(recipient_id)
+        low, high = [actor, recipient_id].minmax
+        # ブロック・友達関係・保留中の申請を1回の往復でまとめて確かめる（以前は3往復）
+        state = tx.get!(FRIEND_REQUEST_STATE, actor, recipient_id, low, high)
+        raise APIError.new(409, 'relationship_conflict') if state[:blocked] || state[:friends]
 
-        existing_id = tx.get_value(<<~SQL, actor, recipient_id)
-          SELECT id FROM friend_requests WHERE status='pending' AND
-           ((requester_id=$1 AND recipient_id=$2) OR (requester_id=$2 AND recipient_id=$1))
-        SQL
-        if existing_id
-          request = get_friend_request(tx, existing_id) or raise NoRowsError
-          raise APIError.new(409, 'relationship_conflict') if request.requester_id == actor
+        if state[:pending_id]
+          raise APIError.new(409, 'relationship_conflict') if state[:pending_requester_id] == actor
 
-          tx.exec("UPDATE friend_requests SET status='accepted', updated_at=clock_timestamp() WHERE id=$1", request.id)
+          # 相手からの保留中の申請があれば承認して友達にする
+          row = tx.get!("UPDATE friend_requests SET status='accepted', updated_at=clock_timestamp() WHERE id=$1 RETURNING #{FRIEND_REQUEST_COLUMNS}", state[:pending_id])
+          request = FriendRequest.new(**row)
           insert_friendship(tx, request)
-          request_id = request.id
+          request
         else
-          request_id = SecureRandom.uuid
-          tx.exec("INSERT INTO friend_requests (id, requester_id, recipient_id, status, created_at, updated_at) VALUES ($1,$2,$3,'pending',clock_timestamp(),clock_timestamp())",
-                  request_id, actor, recipient_id)
+          row = tx.get!(<<~SQL, SecureRandom.uuid, actor, recipient_id)
+            INSERT INTO friend_requests (id, requester_id, recipient_id, status, created_at, updated_at)
+            VALUES ($1, $2, $3, 'pending', clock_timestamp(), clock_timestamp())
+            RETURNING #{FRIEND_REQUEST_COLUMNS}
+          SQL
+          FriendRequest.new(**row)
         end
-        get_friend_request(tx, request_id) or raise NoRowsError
       end
       json_response(201, friend_request_response(request))
     end
@@ -65,16 +82,26 @@ module Isureal
       end
 
       request = relationship_transaction(request.requester_id, request.recipient_id) do |tx|
-        request = get_friend_request(tx, input[:request_id]) or raise NoRowsError
+        # 申請の再取得とブロックの確認を1回の往復にまとめる
+        row = tx.get(<<~SQL, input[:request_id])
+          SELECT #{FRIEND_REQUEST_COLUMNS},
+                 EXISTS(SELECT 1 FROM block_relations b
+                        WHERE (b.blocker_id = f.requester_id AND b.blocked_id = f.recipient_id)
+                           OR (b.blocker_id = f.recipient_id AND b.blocked_id = f.requester_id)) AS blocked
+          FROM friend_requests f WHERE f.id = $1
+        SQL
+        raise NoRowsError if row.nil?
+
+        blocked = row.delete(:blocked)
+        request = FriendRequest.new(**row)
         raise APIError.new(403, 'relationship_action_forbidden') if request.status != 'pending'
 
         if status == 'accepted'
-          raise APIError.new(409, 'relationship_conflict') if blocked?(tx, request.requester_id, request.recipient_id)
+          raise APIError.new(409, 'relationship_conflict') if blocked
 
           insert_friendship(tx, request)
         end
-        tx.exec('UPDATE friend_requests SET status=$2, updated_at=clock_timestamp() WHERE id=$1', request.id, status)
-        get_friend_request(tx, request.id) or raise NoRowsError
+        FriendRequest.new(**tx.get!("UPDATE friend_requests SET status=$2, updated_at=clock_timestamp() WHERE id=$1 RETURNING #{FRIEND_REQUEST_COLUMNS}", request.id, status))
       end
       json_response(200, friend_request_response(request))
     end

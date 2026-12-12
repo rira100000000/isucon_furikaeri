@@ -46,18 +46,18 @@ module Isureal
       end
 
       secret_key = SecureRandom.uuid
-      user = db.transaction do |tx|
-        # ユーザー名が一意である必要があります。
-        tx.exec('LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE')
-        if tx.get_value!('SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)', input[:username])
-          raise APIError.new(409, 'username_taken')
-        end
-
-        user_id = SecureRandom.uuid
-        tx.exec('INSERT INTO users (id, username, secret_key_hash, display_name, region) VALUES ($1, $2, $3, $4, $5)',
-                user_id, input[:username], Digest::SHA256.hexdigest(secret_key), input[:display_name], input[:region])
-        get_user(tx, user_id) or raise NoRowsError
+      # ユーザー名の一意性は users_username_key（ユニークインデックス）で保証する。
+      # テーブル全体をロックしないので、登録が他の処理（投稿・ログインなど）を止めない
+      user_id = SecureRandom.uuid
+      row = begin
+        db.get(<<~SQL, user_id, input[:username], Digest::SHA256.hexdigest(secret_key), input[:display_name], input[:region])
+          INSERT INTO users (id, username, secret_key_hash, display_name, region) VALUES ($1, $2, $3, $4, $5)
+          RETURNING #{USER_COLUMNS.join(', ')}
+        SQL
+      rescue PG::UniqueViolation
+        raise APIError.new(409, 'username_taken')
       end
+      user = User.from_row(row).set_image_key
       json_response(201, { secretKey: secret_key, user: session_user_response(user) })
     end
 
@@ -66,16 +66,21 @@ module Isureal
       env['isureal.username'] = input[:username]
       raise APIError.new(401, 'invalid_credentials') unless USERNAME_PATTERN.match?(input[:username])
 
-      user, session = db.transaction do |tx|
-        row = tx.get('SELECT id, username, secret_key_hash, display_name, bio, profile_image_id, region, account_type, status FROM users WHERE username = $1 FOR NO KEY UPDATE', input[:username])
-        raise APIError.new(401, 'invalid_credentials') if row.nil?
+      # 認証はロックもトランザクションも使わずに確かめる。失敗（総当たりの大半）はクエリ1回で返す
+      row = db.get('SELECT id, username, secret_key_hash, display_name, bio, profile_image_id, region, account_type, status FROM users WHERE username = $1', input[:username])
+      raise APIError.new(401, 'invalid_credentials') if row.nil?
 
-        user = User.from_row(row)
-        if user.status != 'active' || user.secret_key_hash != Digest::SHA256.hexdigest(input[:secret_key])
-          raise APIError.new(401, 'invalid_credentials')
-        end
+      user = User.from_row(row)
+      if user.status != 'active' || user.secret_key_hash != Digest::SHA256.hexdigest(input[:secret_key])
+        raise APIError.new(401, 'invalid_credentials')
+      end
 
-        [user, create_login_session_tx(tx, user.id)]
+      # 成功時だけ行をロックしてセッションを作る。create_login_session_tx が status='active' を確かめ直すので、
+      # 確認からロックまでの間に退会していたら元の実装と同じく 401 にする
+      session = begin
+        db.transaction { |tx| create_login_session_tx(tx, user.id) }.tap { Isureal.session_cache&.invalidated_here(user.id) }
+      rescue NoRowsError
+        raise APIError.new(401, 'invalid_credentials')
       end
       json_response(200, { token: session.token, user: session_user_response(user) })
     end
@@ -126,6 +131,7 @@ module Isureal
 
         user
       end
+      Isureal.session_cache&.invalidated_here(session.user_id) unless input[:region].nil?
       json_response(200, get_me_response(user))
     end
   end

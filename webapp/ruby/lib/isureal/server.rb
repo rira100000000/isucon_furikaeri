@@ -1,16 +1,30 @@
 # frozen_string_literal: true
 
 module Isureal
+  class << self
+    attr_accessor :signature_store, :session_cache
+  end
+
   def self.new_server(config, pool_size:, output: $stdout)
     raise ArgumentError, "invalid server region: #{config.region}" unless UserValidation.valid_region?(config.region)
 
     db = Database.new(config.database_options, size: pool_size)
-    handler_context = HandlerContext.new(db:, config:, ip_bans: IPBanList.new)
-    ActionLog.new(App.new(handler_context:), min_level: config.log_level, output:)
+    ip_bans = IPBanList.new
+    # 読み込みスレッドは Puma のワーカー（fork 後のプロセス）で動かす必要がある。Puma 8 は親プロセスで
+    # アプリを読み込んでから fork するので、ここでは作るだけにして、各ワーカーの最初のリクエストで起動する
+    Isureal.signature_store = SignatureStore.new(db, config:)
+    Isureal.session_cache = ENV.fetch('ISUREAL_SESSION_CACHE', '1') == '1' ? SessionCache.new(config) : nil
+    handler_context = HandlerContext.new(db:, config:, ip_bans:, notification_hub: NotificationHub.new(db))
+    app = AbuseGuard.new(App.new(handler_context:), db:, ip_bans:)
+    IPBanFilter.new(ActionLog.new(app, min_level: config.log_level, output:), db:, ip_bans:)
   end
 
   class App
-    before { ip_ban_middleware }
+    before do
+      Isureal.signature_store&.ensure_started
+      Isureal.session_cache&.ensure_started
+      ip_ban_middleware
+    end
 
     post('/api/initialize') { initialize_handler }
     post('/api/auth/register') { register_handler }

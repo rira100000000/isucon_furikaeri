@@ -7,6 +7,12 @@ module Isureal
     def put_profile_image_handler
       raise APIError.new(415, 'unsupported_media_type') if env['CONTENT_TYPE'] != 'image/jpeg'
 
+      # JPEG は必ず SOI (FF D8) で始まる（libjpeg も先頭2バイトで判定する）。先頭が違えば本体（偽装データは 31 MiB）を読まずに拒否する
+      unless jpeg_stream?
+        env['isureal.abuse'] = 'invalid_image'
+        raise APIError.new(400, 'invalid_profile_image')
+      end
+
       data = request_body
       image = JPEG.decode(data)
       if image.nil?
@@ -26,6 +32,18 @@ module Isureal
         tx.exec('DELETE FROM image_objects WHERE id=$1', row[:profile_image_id]) unless row[:profile_image_id].nil?
       end
       no_content(204)
+    end
+
+    JPEG_SOI = "\xFF\xD8".b.freeze
+
+    def jpeg_stream?
+      input = env['rack.input']
+      return false if input.nil?
+
+      input.rewind if input.respond_to?(:rewind)
+      head = input.read(JPEG_SOI.bytesize)
+      input.rewind if input.respond_to?(:rewind)
+      head == JPEG_SOI
     end
 
     def delete_profile_image_handler

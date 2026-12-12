@@ -1,0 +1,68 @@
+# Linux の Docker Engine 28+ 向け上書き（Docker Desktop では不要）
+# Engine 28+ は別ブリッジからコンテナ IP への直接ルーティングを raw テーブルで DROP するため、
+# Router 経由の app <-> db 通信が届かない。ローカル開発用に各ネットワークでその保護を外す。
+x-unprotected: &unprotected
+  driver_opts:
+    com.docker.network.bridge.gateway_mode_ipv4: nat-unprotected
+
+networks:
+  edge: *unprotected
+  app-asia_net: *unprotected
+  app-europe_net: *unprotected
+  app-america_net: *unprotected
+  db-asia_net: *unprotected
+
+# ---- 計測用（tools/bench.sh で集計）----
+x-measure-volumes: &measure-volumes
+  volumes:
+  - ./tools/measure/nginx-ltsv.conf:/etc/nginx/conf.d/00-ltsv.conf:ro
+
+# Puma の構成を .env から変えて比べるため（既定値はアプリの既定と同じ）
+x-puma-env: &puma-env
+  ISUREAL_WORKERS: ${ISUREAL_WORKERS:-2}
+  ISUREAL_THREADS: ${ISUREAL_THREADS:-16}
+  ISUREAL_DB_POOL_SIZE: ${ISUREAL_DB_POOL_SIZE:-15}
+  # CPU プロファイル（1 で有効。結果は tools/logs/stackprof/<リージョン>/ に出る）
+  ISUREAL_STACKPROF: ${ISUREAL_STACKPROF:-0}
+  # asia から転送された Memories などを受けるための合言葉（.env で設定）
+  ISUREAL_OFFLOAD_SECRET: ${ISUREAL_OFFLOAD_SECRET:-}
+
+services:
+  app-asia:
+    volumes:
+    - ./tools/measure/nginx-ltsv.conf:/etc/nginx/conf.d/00-ltsv.conf:ro
+    - ./tools/logs/stackprof/asia:/tmp/stackprof
+    environment:
+      <<: *puma-env
+      # Memories は europe、エクスポートは america へ転送する（空にすると転送しない）
+      ISUREAL_OFFLOAD_MEMORIES: ${ISUREAL_OFFLOAD_MEMORIES-http://172.29.2.10}
+      ISUREAL_OFFLOAD_EXPORT: ${ISUREAL_OFFLOAD_EXPORT-http://172.29.3.10}
+  app-europe:
+    volumes:
+    - ./tools/measure/nginx-ltsv.conf:/etc/nginx/conf.d/00-ltsv.conf:ro
+    - ./tools/logs/stackprof/europe:/tmp/stackprof
+    environment:
+      <<: *puma-env
+      # 画像 URL の署名の事前計算（2 台で半分ずつ）
+      ISUREAL_SIG_PRECOMPUTE: ${ISUREAL_SIG_PRECOMPUTE_EUROPE-0/2}
+  app-america:
+    volumes:
+    - ./tools/measure/nginx-ltsv.conf:/etc/nginx/conf.d/00-ltsv.conf:ro
+    - ./tools/logs/stackprof/america:/tmp/stackprof
+    environment:
+      <<: *puma-env
+      ISUREAL_SIG_PRECOMPUTE: ${ISUREAL_SIG_PRECOMPUTE_AMERICA-1/2}
+  db-asia:
+    command:
+    - postgres
+    - -c
+    - shared_preload_libraries=pg_stat_statements
+    - -c
+    - pg_stat_statements.track=all
+    - -c
+    - pg_stat_statements.max=10000
+    - -c
+    - track_io_timing=on
+    # ワーカーを増やすと接続数が既定の上限 100 を超えるため
+    - -c
+    - max_connections=300
